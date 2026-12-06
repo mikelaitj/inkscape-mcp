@@ -104,16 +104,36 @@ function Get-Listener([int]$PortNum) {
     return [pscustomobject]@{ ProcId = [int]$conn.OwningProcess; Name = $procName }
 }
 
+function Invoke-LocalHttp([string]$Url) {
+    # Per-request proxy bypass works on both Windows PowerShell 5.1 and PowerShell 7.
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Proxy = $null
+    $request.Timeout = 3000
+    $request.ReadWriteTimeout = 3000
+    $request.AllowAutoRedirect = $false
+    $response = $null
+    $reader = $null
+    try {
+        $response = $request.GetResponse()
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
+        return [pscustomobject]@{ StatusCode = [int]$response.StatusCode; Content = $reader.ReadToEnd() }
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        if ($response) { $response.Close() }
+    }
+}
+
 function Test-OurHealth([string]$Url) {
     try {
-        $r = Invoke-RestMethod -Uri $Url -TimeoutSec 3 -UseBasicParsing
-        return ($r.server -eq 'inkscape-mcp')
+        $r = Invoke-LocalHttp $Url
+        $health = $r.Content | ConvertFrom-Json
+        return ($r.StatusCode -eq 200 -and $health.server -eq 'inkscape-mcp')
     } catch { return $false }
 }
 
 function Test-HttpOk([string]$Url) {
     try {
-        $r = Invoke-WebRequest -Uri $Url -TimeoutSec 3 -UseBasicParsing
+        $r = Invoke-LocalHttp $Url
         return ($r.StatusCode -eq 200)
     } catch { return $false }
 }
@@ -365,7 +385,8 @@ function Invoke-Start {
     Say "Starting backend on 127.0.0.1:$BackendPort ..." 'Cyan'
     $backendArgs = @('run', '--project', $RepoRoot, 'inkscape-mcp', '--mode', 'http', '--host', '127.0.0.1', '--port', "$BackendPort")
     $backend = Start-Hidden $uvExe $backendArgs $RepoRoot $BackendLog $backendEnv
-    if (-not (Wait-Until { Test-OurHealth $HealthUrl } 90 $backend 'backend')) {
+    if (-not (Wait-Until { Test-OurHealth $HealthUrl } 90 $backend 'backend') -and
+        -not (Test-OurHealth $HealthUrl)) {
         Say "ERROR: backend did not become healthy. Last log lines ($BackendLog):" 'Red'
         Show-LogTail $BackendLog
         Stop-Tree $backend.Id
